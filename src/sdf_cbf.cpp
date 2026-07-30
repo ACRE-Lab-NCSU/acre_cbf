@@ -15,6 +15,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
+#include "geometry_msgs/msg/twist_stamped.hpp"
 #include <message_filters/subscriber.h>
 #include <message_filters/synchronizer.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -61,6 +62,7 @@ public:
     // "obstacle" holds a log-odds occupancy value. 0.0 = neutral/unknown (p=0.5).
     // Cells that have never been observed, or were just reset by map_.move(),
     // are NaN, which naturally falls outside both the occupied/free thresholds below.
+    map_.add("elevation"); // This does nothing but we need it so rviz does not crash :(
     map_.add("obstacle", 0.0f);
     map_.add("obstacle_inflated", 0.0f);
     map_.add("sdf");
@@ -87,14 +89,20 @@ private:
     this->declare_parameter("odom_topic", "/Odometry");
     this->get_parameter("odom_topic", odom_topic_);
 
+    this->declare_parameter("nominal_cmd_topic", "/acre/nominal_cmd");
+    this->get_parameter("nominal_cmd_topic", nominal_cmd_topic_);
+
+    this->declare_parameter("safe_cmd_topic", "/cmd_vel");
+    this->get_parameter("safe_cmd_topic", safe_cmd_topic_);
+
     // Register and validate obstacle bounds
-    this->declare_parameter("min_obstacle_height", 0.1);
+    this->declare_parameter("min_obstacle_height", 0.05);
     this->get_parameter("min_obstacle_height", min_obstacle_height_);
     if (min_obstacle_height_< 0.0) {
       RCLCPP_ERROR(this->get_logger(), "min_obstacle_height must be >= 0, got %f.", min_obstacle_height_);
       throw std::runtime_error("Invalid min_obstacle_height parameter");
     }
-    this->declare_parameter("max_obstacle_height", 0.80);
+    this->declare_parameter("max_obstacle_height", 0.50);
     this->get_parameter("max_obstacle_height", max_obstacle_height_);
     if (max_obstacle_height_< 0.0) {
       RCLCPP_ERROR(this->get_logger(), "max_obstacle_height must be >= 0, got %f.", max_obstacle_height_);
@@ -108,26 +116,30 @@ private:
     }
 
     // Register and validate map params
-    this->declare_parameter("resolution", 0.05);
+    this->declare_parameter("resolution", 0.10);
     this->get_parameter("resolution", resolution_);
     if (resolution_ <= 0.0) {
       RCLCPP_ERROR(this->get_logger(), "resolution must be > 0, got %f.", resolution_);
       throw std::runtime_error("Invalid resolution parameter");
     }
-    this->declare_parameter("size_x", 5.08);
-    this->declare_parameter("size_x", 5.08);
+    this->declare_parameter("size_x", 8.00);
     this->get_parameter("size_x", size_x_);
     if (size_x_ <= 0.0) {
       RCLCPP_ERROR(this->get_logger(), "size_x must be > 0, got %f.", size_x_);
       throw std::runtime_error("Invalid size_x parameter");
     }
-    this->declare_parameter("size_y", 4.78);
-    this->declare_parameter("size_y", 4.78);
+    this->declare_parameter("size_y", 8.0);
     this->get_parameter("size_y", size_y_);
     if (size_y_ <= 0.0) {
       RCLCPP_ERROR(this->get_logger(), "size_y must be > 0, got %f.", size_y_);
       throw std::runtime_error("Invalid size_y parameter");
     }
+
+    this->declare_parameter("min_hits", 2);
+    this->get_parameter("min_hits", min_hits_);
+
+    this->declare_parameter("min_hit_ratio", 0.3);
+    this->get_parameter("min_hit_ratio", min_hit_ratio_);
 
     // Register and Validate sdf/cbf params
     this->declare_parameter("sigma", 0.05);
@@ -137,8 +149,7 @@ private:
       throw std::runtime_error("Invalid sigma parameter");
     }
 
-    this->declare_parameter("obstacle_inflation", 0.00);
-    this->declare_parameter("obstacle_inflation", 0.00);
+    this->declare_parameter("obstacle_inflation", 0.02);
     this->get_parameter("obstacle_inflation", obstacle_inflation_);
     if (obstacle_inflation_ < 0.0) {
       RCLCPP_ERROR(this->get_logger(), "obstacle_inflation must be >= 0, got %f.", obstacle_inflation_);
@@ -205,34 +216,46 @@ private:
    */
   void raytrace_points(grid_map::Position& robot_pos, const pcl::PointCloud<pcl::PointXYZ>::Ptr& pc) {
     grid_map::Index robot_index;
-    bool have_robot_index = map_.getIndex(robot_pos, robot_index);
-    if (!have_robot_index) return;
+    if (!map_.getIndex(robot_pos, robot_index)) return;
 
-    // classify every point
-    std::vector<Endpoint> endpoints;
-    endpoints.reserve(pc->points.size());
-
+    // Aggregate all points into per-cell counts, once per scan.
+    std::map<std::pair<int,int>, CellVote> votes;
     for (const auto& pt : pc->points) {
-      grid_map::Index end_index;
-      if (!map_.getIndex(grid_map::Position(pt.x, pt.y), end_index)) continue;
+      grid_map::Index idx;
+      if (!map_.getIndex(grid_map::Position(pt.x, pt.y), idx)) continue;
 
-      double height_above_ground = pt.z - GROUND_PLANE_;
-      bool occupied = (height_above_ground > min_obstacle_height_ &&
-                        height_above_ground < max_obstacle_height_);
-      endpoints.push_back({end_index, static_cast<float>(height_above_ground), occupied});
+      double h = pt.z - GROUND_PLANE_;
+      // Check if the point falls within the height bounds
+      bool in_band = (h > min_obstacle_height_ && h < max_obstacle_height_);
+
+      auto& v = votes[{idx(0), idx(1)}]; // Create a vote for this cell
+      v.index = idx;
+      v.total_count++; // increment the point count for this cell
+      if (in_band) v.in_band_count++; // If the point is in bounds
     }
 
-    // Raytrace from robots position to every point in the cropped map. We accumulate
-    // log-odds evidence of "free" for every cell along the path
-    // Bayesian update: l(mk|z1:t) = l(mk|z1:t-1) + l(mk|zt)).
-    for (const auto& ep : endpoints) {
-      grid_map::LineIterator line(map_, robot_index, ep.index);
+    // Classifey each cell
+    for (auto& [key, v] : votes) {
+      // A Cell is considered occupied if enough points fall in that cell and if the ratio if
+      // points in the height bounds and the total number of points for that cell is higher than the min
+      bool occupied = (v.in_band_count >= min_hits_) &&
+                (static_cast<double>(v.in_band_count) / v.total_count >= min_hit_ratio_);
+
+      // Trace a ray from the robots position to the cell
+      grid_map::LineIterator line(map_, robot_index, v.index);
       for (; !line.isPastEnd(); ++line) {
         grid_map::Index idx(*line);
+        bool is_endpoint = (idx(0) == v.index(0) && idx(1) == v.index(1));
 
-        bool is_endpoint = (idx(0) == ep.index(0) && idx(1) == ep.index(1));
-        float increment = is_endpoint ? (ep.occupied ? L_OCC : L_FREE) : L_FREE;
+        float increment;
+        if (is_endpoint) {
+          if (!occupied) continue; // Insufficent points for this endpoint.
+          increment = L_OCC;
+        } else {
+          increment = L_FREE;
+        }
 
+        // Apply Log odds
         float prior = std::isnan(map_.at("obstacle", idx)) ? 0.0f : map_.at("obstacle", idx);
         map_.at("obstacle", idx) = std::clamp(prior + increment, L_MIN, L_MAX);
       }
@@ -432,9 +455,15 @@ private:
     bool occupied;
   };
 
+  struct CellVote {
+    grid_map::Index index;
+    int in_band_count = 0;
+    int total_count = 0;
+  };
+
   static constexpr int OCCUPIED_VALUE = 255;
   static constexpr int FREE_VALUE = 0;
-  static constexpr double GROUND_PLANE_ = -0.37;
+  static constexpr double GROUND_PLANE_ = -0.37f;
 
   // log-odds increments for inverse sensor model
   static constexpr float L_OCC = 0.85f;   // positive: evidence of occupancy per hit
@@ -452,11 +481,15 @@ private:
 
   std::string point_cloud_topic_;
   std::string odom_topic_;
+  std::string nominal_cmd_topic_;
+  std::string safe_cmd_topic_;
   double min_obstacle_height_;
   double max_obstacle_height_;
   double resolution_;
   double size_x_;
   double size_y_;
+  int min_hits_;
+  double min_hit_ratio_;
   double sigma_;
   double obstacle_inflation_;
   double robot_length_;
@@ -464,6 +497,8 @@ private:
   grid_map::GridMap map_;
 
   rclcpp::Publisher<grid_map_msgs::msg::GridMap>::SharedPtr grid_map_pub_;
+  //rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr nominal_cmd_topic_;
+  //rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr safe_cmd_topic_;
   message_filters::Subscriber<sensor_msgs::msg::PointCloud2> point_cloud_sub_;
   message_filters::Subscriber<nav_msgs::msg::Odometry> odom_sub_;
   std::shared_ptr<message_filters::Synchronizer<SyncPolicy>> sync_; 
