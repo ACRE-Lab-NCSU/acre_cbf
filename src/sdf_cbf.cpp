@@ -14,15 +14,17 @@
  */
 
 #include "rclcpp/rclcpp.hpp"
+#include <tf2/utils.h>
+
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include <message_filters/subscriber.h>
 #include <message_filters/synchronizer.h>
 #include <message_filters/sync_policies/approximate_time.h>
 #include <nav_msgs/msg/odometry.hpp>
-#include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
+#include <grid_map_core/GridMap.hpp>
 #include <grid_map_ros/GridMapRosConverter.hpp>
 #include <grid_map_msgs/msg/grid_map.hpp>
 #include <grid_map_core/Polygon.hpp>
@@ -56,7 +58,12 @@ public:
 
     sync_->registerCallback(&SdfCbf::point_cloud_callback, this);
 
+    nominal_cmd_sub_ = this->create_subscription<geometry_msgs::msg::TwistStamped>(
+        nominal_cmd_topic_, 10,
+        std::bind(&SdfCbf::safety_filter_callback, this, std::placeholders::_1));
+
     grid_map_pub_ = this->create_publisher<grid_map_msgs::msg::GridMap>("/acre/sdf_cbf", 10);
+    safe_cmd_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>("cmd_vel", 10);
 
     // create map
     // "obstacle" holds a log-odds occupancy value. 0.0 = neutral/unknown (p=0.5).
@@ -444,6 +451,71 @@ private:
     grid_map_pub_->publish(std::move(out_msg));
   }
 
+  /**
+   * @brief Closed-form CBF-QP solution for unicycle kinematics with a scalar barrier h(x, y).
+   */
+  Eigen::Vector2d apply_cbf(const Eigen::Vector2d& nominal_cmd, double h,
+                              const Eigen::Vector3d& grad_h, double theta)
+  {
+    // Take the Lie Derivative of h(x) over the control vector field g(x)
+    Eigen::Matrix<double, 3, 2> g_x;
+    g_x << std::cos(theta), 0.0,
+          std::sin(theta), 0.0,
+          0.0,             1.0;
+
+    Eigen::RowVector2d L_g = grad_h.transpose() * g_x;
+
+    // determine value of eta
+    double eta = 0.0;
+    if (L_g.squaredNorm() > 1e-9) {  // avoid divide-by-near-zero, not just exact zero
+      eta = -(L_g.dot(nominal_cmd) + alpha_ * h) / L_g.squaredNorm();
+    }
+
+    return nominal_cmd + std::max(0.0, eta) * L_g.transpose();
+  }
+
+  /**
+   * @brief Publishes SDF GridMap by computing a smooth SDF from a point cloud
+   * @param cloud_msg The point cloud message
+   * @param odom_msg The robots odometry.
+   */
+  void safety_filter_callback(const geometry_msgs::msg::twist_stamped& cmd_msg)
+  {
+    double theta = tf2::getYaw(latest_odom_orientation_);
+    grid_map::Position robot_pos(latest_odom_position_.x, latest_odom_position_.y);
+
+    // lookahead point so grad_h has a nonzero theta-component
+    grid_map::Position lookahead_pos(
+        robot_pos.x() + lookahead_dist_ * std::cos(theta),
+        robot_pos.y() + lookahead_dist_ * std::sin(theta));
+
+    float h, hx, hy;
+    bool ok = interpolate_layer("sdf_gaussian", lookahead_pos, h)
+          && interpolate_layer("sdf_grad_x",   lookahead_pos, hx)
+          && interpolate_layer("sdf_grad_y",   lookahead_pos, hy);
+
+    if (!ok) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                            "Lookahead point outside map bounds, publishing zero velocity.");
+      publish_zero_cmd(nominal_cmd_msg->header);
+      return;
+    }
+
+    // grad_h in (x, y, theta) w.r.t. the lookahead-augmented h
+    Eigen::Vector3d grad_h;
+    grad_h << hx, hy, lookahead_dist_ * (-hx * std::sin(theta) + hy * std::cos(theta));
+
+    Eigen::Vector2d nominal_cmd(nominal_cmd_msg->twist.linear.x, nominal_cmd_msg->twist.angular.z);
+
+    Eigen::Vector2d safe_cmd = apply_cbf(nominal_cmd, static_cast<double>(h), grad_h, theta);
+
+    geometry_msgs::msg::TwistStamped out_msg;
+    out_msg.header = nominal_cmd_msg->header;
+    out_msg.twist.linear.x = safe_cmd(0);
+    out_msg.twist.angular.z = safe_cmd(1);
+    safe_cmd_pub_->publish(out_msg);
+  }
+
   using SyncPolicy = message_filters::sync_policies::ApproximateTime<
           sensor_msgs::msg::PointCloud2, 
           nav_msgs::msg::Odometry
@@ -497,8 +569,8 @@ private:
   grid_map::GridMap map_;
 
   rclcpp::Publisher<grid_map_msgs::msg::GridMap>::SharedPtr grid_map_pub_;
-  //rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr nominal_cmd_topic_;
-  //rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr safe_cmd_topic_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr nominal_cmd_sub_;
+  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr safe_cmd_pub_;
   message_filters::Subscriber<sensor_msgs::msg::PointCloud2> point_cloud_sub_;
   message_filters::Subscriber<nav_msgs::msg::Odometry> odom_sub_;
   std::shared_ptr<message_filters::Synchronizer<SyncPolicy>> sync_; 
