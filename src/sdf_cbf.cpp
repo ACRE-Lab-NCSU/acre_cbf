@@ -180,6 +180,13 @@ private:
       RCLCPP_ERROR(this->get_logger(), "robot_width must be > 0, got %f.", robot_width_);
       throw std::runtime_error("Invalid rrobot_width parameter");
     }
+
+    this->declare_parameter("lookahead_dist", 0.15);
+    this->get_parameter("lookahead_dist", lookahead_dist_);
+    if (lookahead_dist_ < 0.0) {
+      RCLCPP_ERROR(this->get_logger(), "lookahead_dist must be > 0, got %f.", lookahead_dist_);
+      throw std::runtime_error("Invalid lookahead_dist parameter");
+    }
   }
 
   /**
@@ -490,11 +497,11 @@ private:
         robot_pos.y() + lookahead_dist_ * std::sin(theta));
 
     float h, hx, hy;
-    bool ok = interpolate_layer("sdf_gaussian", lookahead_pos, h)
+    bool in_bounds = interpolate_layer("sdf_gaussian", lookahead_pos, h)
           && interpolate_layer("sdf_grad_x",   lookahead_pos, hx)
           && interpolate_layer("sdf_grad_y",   lookahead_pos, hy);
 
-    if (!ok) {
+    if (!in_bounds) {
       RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
                             "Lookahead point outside map bounds, publishing zero velocity.");
       publish_zero_cmd(nominal_cmd_msg->header);
@@ -560,12 +567,13 @@ private:
   double resolution_;
   double size_x_;
   double size_y_;
-  int min_hits_;
+  int min_hits_;    lookahead_dist_
   double min_hit_ratio_;
   double sigma_;
   double obstacle_inflation_;
   double robot_length_;
   double robot_width_;
+  double lookahead_dist_
   grid_map::GridMap map_;
 
   rclcpp::Publisher<grid_map_msgs::msg::GridMap>::SharedPtr grid_map_pub_;
