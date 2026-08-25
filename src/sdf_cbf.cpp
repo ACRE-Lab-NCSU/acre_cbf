@@ -15,6 +15,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include <tf2/utils.h>
+#include <mutex>
 
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
@@ -51,12 +52,16 @@ public:
 
     // Setup subscribers and publishers
     point_cloud_sub_.subscribe(this, point_cloud_topic_);
-    odom_sub_.subscribe(this, odom_topic_);
+    map_odom_sub_.subscribe(this, odom_topic_);
 
     sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(
-        SyncPolicy(10), point_cloud_sub_, odom_sub_);
+        SyncPolicy(10), point_cloud_sub_, map_odom_sub_);
 
     sync_->registerCallback(&SdfCbf::point_cloud_callback, this);
+
+    odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
+        odom_topic_, 10,
+        std::bind(&SdfCbf::odom_callback, this, std::placeholders::_1));
 
     nominal_cmd_sub_ = this->create_subscription<geometry_msgs::msg::TwistStamped>(
         nominal_cmd_topic_, 10,
@@ -84,6 +89,14 @@ public:
   }
 
 private:
+
+  void odom_callback(const nav_msgs::msg::Odometry::SharedPtr msg)
+  {
+    std::lock_guard<std::mutex> lock(odom_mutex_);
+    latest_odom_position_ = msg->pose.pose.position;
+    latest_odom_orientation_ = msg->pose.pose.orientation;
+  }
+
   /**
    * @brief Registers and Validates Node input parameters.
    * @throw std::runtime_error if a parameter cannot be validated.
@@ -186,6 +199,13 @@ private:
     if (lookahead_dist_ < 0.0) {
       RCLCPP_ERROR(this->get_logger(), "lookahead_dist must be > 0, got %f.", lookahead_dist_);
       throw std::runtime_error("Invalid lookahead_dist parameter");
+    }
+
+    this->declare_parameter("alpha", 1.0);
+    this->get_parameter("alpha", alpha_);
+    if (alpha_ <= 0.0) {
+      RCLCPP_ERROR(this->get_logger(), "alpha must be > 0, got %f.", alpha_);
+      throw std::runtime_error("Invalid alpha parameter");
     }
   }
 
@@ -453,9 +473,40 @@ private:
       }
     }
 
+    // Publish a read-only snapshot for safety_filter_callback to query, so the
+    // safety filter never reads map_ directly while it's being mutated above.
+    {
+      std::lock_guard<std::mutex> lock(query_map_mutex_);
+      query_map_ = map_;
+    }
+
     // Publish map
     auto out_msg = grid_map::GridMapRosConverter::toMessage(map_);
     grid_map_pub_->publish(std::move(out_msg));
+  }
+
+  /**
+   * @brief Interpolates the SDF barrier value and its gradient from the query snapshot at a world-frame position.
+   *        Reads from query_map_ (not map_) so this can safely run concurrently with point_cloud_callback's
+   *        in-progress map updates; all three values come from the same snapshot for consistency.
+   * @param pos World-frame position to query.
+   * @param h Interpolated sdf_gaussian value at pos (output).
+   * @param hx Interpolated sdf_grad_x value at pos (output).
+   * @param hy Interpolated sdf_grad_y value at pos (output).
+   * @return false if pos is outside the snapshot's bounds (including before the first snapshot exists).
+   */
+  bool interpolate_barrier(const grid_map::Position& pos, float& h, float& hx, float& hy)
+  {
+    std::lock_guard<std::mutex> lock(query_map_mutex_);
+    if (!query_map_.isInside(pos)) return false;
+    try {
+      h  = static_cast<float>(query_map_.atPosition("sdf_gaussian", pos, grid_map::InterpolationMethods::INTER_LINEAR));
+      hx = static_cast<float>(query_map_.atPosition("sdf_grad_x",   pos, grid_map::InterpolationMethods::INTER_LINEAR));
+      hy = static_cast<float>(query_map_.atPosition("sdf_grad_y",   pos, grid_map::InterpolationMethods::INTER_LINEAR));
+    } catch (const std::out_of_range&) {
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -486,38 +537,46 @@ private:
    * @param cloud_msg The point cloud message
    * @param odom_msg The robots odometry.
    */
-  void safety_filter_callback(const geometry_msgs::msg::twist_stamped& cmd_msg)
+  void safety_filter_callback(const geometry_msgs::msg::TwistStamped& nominal_cmd_msg)
   {
-    double theta = tf2::getYaw(latest_odom_orientation_);
-    grid_map::Position robot_pos(latest_odom_position_.x, latest_odom_position_.y);
+    geometry_msgs::msg::Point pos;
+    geometry_msgs::msg::Quaternion orientation;
+    {
+      std::lock_guard<std::mutex> lock(odom_mutex_);
+      pos = latest_odom_position_;
+      orientation = latest_odom_orientation_;
+    }
 
-    // lookahead point so grad_h has a nonzero theta-component
+    double theta = tf2::getYaw(orientation);
+    grid_map::Position robot_pos(pos.x, pos.y);
+
     grid_map::Position lookahead_pos(
         robot_pos.x() + lookahead_dist_ * std::cos(theta),
         robot_pos.y() + lookahead_dist_ * std::sin(theta));
 
     float h, hx, hy;
-    bool in_bounds = interpolate_layer("sdf_gaussian", lookahead_pos, h)
-          && interpolate_layer("sdf_grad_x",   lookahead_pos, hx)
-          && interpolate_layer("sdf_grad_y",   lookahead_pos, hy);
+    bool in_bounds = interpolate_barrier(lookahead_pos, h, hx, hy);
 
     if (!in_bounds) {
       RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
                             "Lookahead point outside map bounds, publishing zero velocity.");
-      publish_zero_cmd(nominal_cmd_msg->header);
+      geometry_msgs::msg::TwistStamped out_msg;
+      out_msg.header = nominal_cmd_msg.header;
+      out_msg.twist.linear.x = 0.0;
+      out_msg.twist.angular.z = 0.0;
+      safe_cmd_pub_->publish(out_msg);
       return;
     }
 
-    // grad_h in (x, y, theta) w.r.t. the lookahead-augmented h
     Eigen::Vector3d grad_h;
     grad_h << hx, hy, lookahead_dist_ * (-hx * std::sin(theta) + hy * std::cos(theta));
 
-    Eigen::Vector2d nominal_cmd(nominal_cmd_msg->twist.linear.x, nominal_cmd_msg->twist.angular.z);
+    Eigen::Vector2d nominal_cmd(nominal_cmd_msg.twist.linear.x, nominal_cmd_msg.twist.angular.z);
 
     Eigen::Vector2d safe_cmd = apply_cbf(nominal_cmd, static_cast<double>(h), grad_h, theta);
 
     geometry_msgs::msg::TwistStamped out_msg;
-    out_msg.header = nominal_cmd_msg->header;
+    out_msg.header = nominal_cmd_msg.header;
     out_msg.twist.linear.x = safe_cmd(0);
     out_msg.twist.angular.z = safe_cmd(1);
     safe_cmd_pub_->publish(out_msg);
@@ -558,6 +617,11 @@ private:
 
   static constexpr float DECAY_FACTOR = 0.98f;
 
+  std::mutex odom_mutex_;
+  geometry_msgs::msg::Point latest_odom_position_;
+  geometry_msgs::msg::Quaternion latest_odom_orientation_;
+  std::mutex query_map_mutex_;
+  grid_map::GridMap query_map_;
   std::string point_cloud_topic_;
   std::string odom_topic_;
   std::string nominal_cmd_topic_;
@@ -567,20 +631,22 @@ private:
   double resolution_;
   double size_x_;
   double size_y_;
-  int min_hits_;    lookahead_dist_
+  int min_hits_;
   double min_hit_ratio_;
   double sigma_;
   double obstacle_inflation_;
   double robot_length_;
   double robot_width_;
-  double lookahead_dist_
+  double alpha_;
+  double lookahead_dist_;
   grid_map::GridMap map_;
 
   rclcpp::Publisher<grid_map_msgs::msg::GridMap>::SharedPtr grid_map_pub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr nominal_cmd_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr safe_cmd_pub_;
   message_filters::Subscriber<sensor_msgs::msg::PointCloud2> point_cloud_sub_;
-  message_filters::Subscriber<nav_msgs::msg::Odometry> odom_sub_;
+  message_filters::Subscriber<nav_msgs::msg::Odometry> map_odom_sub_;
   std::shared_ptr<message_filters::Synchronizer<SyncPolicy>> sync_; 
 };
 
