@@ -118,16 +118,18 @@ private:
     // Register and validate obstacle bounds
     this->declare_parameter("min_obstacle_height", 0.05);
     this->get_parameter("min_obstacle_height", min_obstacle_height_);
-    if (min_obstacle_height_< 0.0) {
+    if (min_obstacle_height_< 0.0f) {
       RCLCPP_ERROR(this->get_logger(), "min_obstacle_height must be >= 0, got %f.", min_obstacle_height_);
       throw std::runtime_error("Invalid min_obstacle_height parameter");
     }
+
     this->declare_parameter("max_obstacle_height", 0.50);
     this->get_parameter("max_obstacle_height", max_obstacle_height_);
-    if (max_obstacle_height_< 0.0) {
+    if (max_obstacle_height_< 0.0f) {
       RCLCPP_ERROR(this->get_logger(), "max_obstacle_height must be >= 0, got %f.", max_obstacle_height_);
       throw std::runtime_error("Invalid max_obstacle_height parameter");
     }
+
     if (max_obstacle_height_ <= min_obstacle_height_) {
       RCLCPP_ERROR(this->get_logger(),
           "max_obstacle_height (%f) must be greater than min_obstacle_height (%f).",
@@ -138,20 +140,22 @@ private:
     // Register and validate map params
     this->declare_parameter("resolution", 0.10);
     this->get_parameter("resolution", resolution_);
-    if (resolution_ <= 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "resolution must be > 0, got %f.", resolution_);
+    if (resolution_ <= 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "resolution must be > 0.0, got %f.", resolution_);
       throw std::runtime_error("Invalid resolution parameter");
     }
+
     this->declare_parameter("size_x", 8.00);
     this->get_parameter("size_x", size_x_);
-    if (size_x_ <= 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "size_x must be > 0, got %f.", size_x_);
+    if (size_x_ <= 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "size_x must be > 0.0, got %f.", size_x_);
       throw std::runtime_error("Invalid size_x parameter");
     }
+
     this->declare_parameter("size_y", 8.0);
     this->get_parameter("size_y", size_y_);
-    if (size_y_ <= 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "size_y must be > 0, got %f.", size_y_);
+    if (size_y_ <= 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "size_y must be > 0.0 got %f.", size_y_);
       throw std::runtime_error("Invalid size_y parameter");
     }
 
@@ -164,47 +168,47 @@ private:
     // Register and Validate sdf/cbf params
     this->declare_parameter("sigma", 0.05);
     this->get_parameter("sigma", sigma_);
-    if (sigma_ < 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "sigma must be > 0.");
+    if (sigma_ < 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "sigma must be > 0.0.");
       throw std::runtime_error("Invalid sigma parameter");
     }
 
     this->declare_parameter("obstacle_inflation", 0.02);
     this->get_parameter("obstacle_inflation", obstacle_inflation_);
-    if (obstacle_inflation_ < 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "obstacle_inflation must be >= 0, got %f.", obstacle_inflation_);
+    if (obstacle_inflation_ < 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "obstacle_inflation must be >= 0.0, got %f.", obstacle_inflation_);
       throw std::runtime_error("Invalid obstacle_inflation parameter");
     }
-    if (obstacle_inflation_ == 0.0) {
-      RCLCPP_INFO(this->get_logger(), "obstacle_inflation set to 0. This disables obstacle inflation.");
+    if (obstacle_inflation_ == 0.0f) {
+      RCLCPP_INFO(this->get_logger(), "obstacle_inflation set to 0.0.");
     }
 
     // Register and validate robot params
     this->declare_parameter("robot_length", 0.7);
     this->get_parameter("robot_length", robot_length_);
-    if (robot_length_ <= 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "robot_length must be > 0, got %f.", robot_length_);
+    if (robot_length_ <= 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "robot_length must be > 0.0, got %f.", robot_length_);
       throw std::runtime_error("Invalid robot_length parameter");
     }
 
     this->declare_parameter("robot_width", 0.35);
     this->get_parameter("robot_width", robot_width_);
-    if (robot_width_ <= 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "robot_width must be > 0, got %f.", robot_width_);
+    if (robot_width_ <= 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "robot_width must be > 0.0, got %f.", robot_width_);
       throw std::runtime_error("Invalid rrobot_width parameter");
     }
 
     this->declare_parameter("lookahead_dist", 0.15);
     this->get_parameter("lookahead_dist", lookahead_dist_);
-    if (lookahead_dist_ < 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "lookahead_dist must be > 0, got %f.", lookahead_dist_);
+    if (lookahead_dist_ < 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "lookahead_dist must be > 0.0, got %f.", lookahead_dist_);
       throw std::runtime_error("Invalid lookahead_dist parameter");
     }
 
     this->declare_parameter("alpha", 1.0);
     this->get_parameter("alpha", alpha_);
-    if (alpha_ <= 0.0) {
-      RCLCPP_ERROR(this->get_logger(), "alpha must be > 0, got %f.", alpha_);
+    if (alpha_ <= 0.0f) {
+      RCLCPP_ERROR(this->get_logger(), "alpha must be > 0.0, got %f.", alpha_);
       throw std::runtime_error("Invalid alpha parameter");
     }
   }
@@ -345,7 +349,7 @@ private:
    */
   cv::Mat apply_guassian_blur(const cv::Mat& sdf_meters)
   {
-    // Use Gaussian blur to create a smooth sdf from a grid
+    // Use Gaussian blur to create a smooth sdf
     double sigma_px = sigma_ / map_.getResolution();
     int ksize = 2 * static_cast<int>(std::ceil(3.0 * sigma_px)) + 1; // kernal size needs to be odd
     cv::Mat sdf_smooth;

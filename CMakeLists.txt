@@ -46,6 +46,10 @@ ament_target_dependencies(sdf_cbf
   tf2_geometry_msgs
 )
 
+install(DIRECTORY config
+  DESTINATION share/${PROJECT_NAME}
+)
+
 install(TARGETS
   sdf_cbf
   DESTINATION lib/${PROJECT_NAME}
