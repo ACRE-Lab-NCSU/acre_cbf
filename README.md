@@ -54,7 +54,7 @@ ros2 run acre_cbf safety_filter --ros-args \
 ```
 
 # Config
-Configuration files can be found in ```config/```.
+Configuration files can be found in ```config/```. It is recommended to alter configuration varibles using these files rather than when running nodes in the command line.
 
 ### ```common.yaml```
 The ```common.yaml``` file is used to define shared configurations across system components. All of the launch files use and import these configurations.
