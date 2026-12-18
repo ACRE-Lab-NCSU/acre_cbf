@@ -1,0 +1,7 @@
+/**:
+  ros__parameters:
+    use_sim_time: false
+    odom_topic: "/Odometry"
+
+    # Fixed world frame of the octomap, odometry and SDF map (octomap_server, gauss_sdf_cbf).
+    frame_id: "camera_init"

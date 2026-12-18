@@ -16,7 +16,7 @@ The **acre_cbf** package depends on the following tools, packages, and libraries
 # Build
 1. Build the Docker image
     ```shell
-    docker build -t acre_cbf .
+    docker build --no-cache -t acre_cbf .
     ```
 2. Run the Docker image
     ```shell

@@ -1,0 +1,22 @@
+safety_filter:
+  ros__parameters:
+
+    # ROS2 Topics
+    nominal_cmd_topic: "/acre/nominal_cmd"
+    safe_cmd_topic: "/cmd_vel"
+
+    # Dynamics model (acre_core plugin) and its parameters
+    dynamics_model: "acre_core::Unicycle"
+    dynamics:
+      lookahead: 0.15
+
+    # Barriers (acre_cbf plugins).
+    barriers: ["obstacles"]
+    obstacles:
+      plugin: "acre_cbf::GridMapBarrier"
+      topic: "/acre/gauss_sdf_cbf"         # Should match gauss_sdf_cbf.map_topic
+      h_layer: "h"
+      grad_x_layer: "grad_x"
+      grad_y_layer: "grad_y"
+      alpha: 1.0
+      max_age: 0.5

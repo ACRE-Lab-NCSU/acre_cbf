@@ -1,0 +1,22 @@
+gauss_sdf_cbf:
+  ros__parameters:
+
+    # ROS2 Topics
+    octomap_topic: "/octomap_full"         # use octomap_full, not octomap_binary
+    map_topic: "/acre/gauss_sdf_cbf"       # Should match safety_filter.<barrier>.topic
+
+    # Obstacle Bounds
+    min_obstacle_height: 0.05
+    max_obstacle_height: 0.50
+
+    # Gridmap Params
+    resolution: 0.10
+    size_x: 8.0
+    size_y: 8.0
+
+    # Occupancy probability at or above which a cell counts as occupied
+    occupancy_thres: 0.5
+
+    # SDF Params
+    sigma: 0.05
+    obstacle_inflation: 0.02

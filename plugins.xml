@@ -1,0 +1,5 @@
+<library path="acre_cbf_plugins">
+  <class type="acre_cbf::GridMapBarrier" base_class_type="acre_cbf::BarrierFunction">
+    <description>Position-based barrier read from h and gradient layers of a GridMap.</description>
+  </class>
+</library>

@@ -8,4 +8,5 @@ docker run -it --rm \
     --device /dev/dri \
     -e "CYCLONEDDS_URI=<CycloneDDS><Domain><General><Interfaces><NetworkInterface name=\"enp1s0f0\"/></Interfaces></General></Domain></CycloneDDS>" \
     -v $(pwd):/ros2_ws/src/acre_cbf:z \
+    -v $(pwd)/../acre_core:/ros2_ws/src/acre_core:z \
     acre_cbf

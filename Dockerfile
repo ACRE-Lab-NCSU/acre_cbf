@@ -21,6 +21,11 @@ RUN apt-get update && apt-get install -y \
     ros-humble-geometry-msgs \
     ros-humble-nav-msgs \
     ros-humble-sensor-msgs \
+    ros-humble-octomap \
+    ros-humble-octomap-msgs \
+    ros-humble-octomap-ros \
+    ros-humble-octomap-server \
+    ros-humble-octomap-rviz-plugins \
     && rm -rf /var/lib/apt/lists/*
 
 # Clone and build Unitree CycloneDDS packages
@@ -38,13 +43,22 @@ RUN mkdir -p /opt/anybotics_ws/src && \
     cd /opt/anybotics_ws && \
     . /opt/ros/humble/setup.sh && \
     rosdep install -y --ignore-src --from-paths src && \
-    colcon build --symlink-install && \
+    colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release && \
     rm -rf /var/lib/apt/lists/*
+
+# ACRE core 
+RUN mkdir -p /opt/acre_ws/src && \
+    git clone --depth 1 --branch main \
+        https://github.com/ACRE-Lab-NCSU/acre_core.git /opt/acre_ws/src/acre_core && \
+    cd /opt/acre_ws && \
+    . /opt/ros/humble/setup.sh && \
+    colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
 
 RUN printf '#!/bin/bash\n\
 set -e\n\
 source /opt/ros/humble/setup.sh\n\
 source /opt/anybotics_ws/install/setup.bash\n\
+source /opt/acre_ws/install/setup.bash\n\
 source /opt/unitree_ros2/cyclonedds_ws/install/setup.bash\n\
 if [ -d /ros2_ws/src ]; then\n\
   cd /ros2_ws\n\
